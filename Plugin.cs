@@ -8,7 +8,7 @@ using Unity.Jobs;
 
 namespace LegsNotArms;
 
-[BepInPlugin(Constants.GUID, Constants.Name, Constants.Version)]
+[BepInPlugin(Constants.Guid, Constants.Name, Constants.Version)]
 public class Plugin : BaseUnityPlugin
 {
     private static   Plugin                      instance;
@@ -27,7 +27,7 @@ public class Plugin : BaseUnityPlugin
     {
         instance = this;
 
-        harmony = new Harmony(Constants.GUID);
+        harmony = new Harmony(Constants.Guid);
         harmony.Patch(
                 AccessTools.Method(typeof(GorillaIKMgr), nameof(GorillaIKMgr.LateUpdate)),
                 postfix: new HarmonyMethod(typeof(Plugin), nameof(AfterIKUpdate)));
