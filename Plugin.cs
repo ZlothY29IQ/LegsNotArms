@@ -1,79 +1,172 @@
-﻿using BepInEx;
-using ExitGames.Client.Photon;
+﻿using System.Collections.Generic;
+using BepInEx;
 using HarmonyLib;
-using LegsNotArms.Patches;
-using Photon.Pun;
-using UnityEngine;
+using LegsNotArms.Networking;
+using LegsNotArms.Rigging;
+using Photon.Realtime;
+using Unity.Jobs;
 
 namespace LegsNotArms;
 
 [BepInPlugin(Constants.GUID, Constants.Name, Constants.Version)]
 public class Plugin : BaseUnityPlugin
 {
-    private const float DefaultYPosition = 0.3432f;
-    private const float LegsYPosition    = 0.0432f;
+    private static   Plugin                      instance;
+    private readonly Dictionary<VRRig, RigBones> leggyRigs = new();
+    private          Harmony                     harmony;
+
+    private NetworkManager networking;
 
     private void Start()
     {
         GorillaTagger.OnPlayerSpawned(OnPlayerSpawned);
-
-        PhotonNetwork.SetPlayerCustomProperties(new Hashtable { { Constants.Name, Constants.Version }, });
-
-        Harmony harmony = new(Constants.GUID);
-        harmony.PatchAll();
-
-        RigSpawnedPatch.OnRigSpawned += rig =>
-                                        {
-                                            if (!rig.creator.GetPlayerRef().CustomProperties
-                                                    .ContainsKey(Constants.Name))
-                                                return;
-
-                                            Transform left  = GetShoulderTransform(rig, true);
-                                            Transform right = GetShoulderTransform(rig, false);
-
-                                            Vector3 lPos = left.localPosition;
-                                            Vector3 rPos = right.localPosition;
-
-                                            lPos.y = LegsYPosition;
-                                            rPos.y = LegsYPosition;
-
-                                            left.localPosition  = lPos;
-                                            right.localPosition = rPos;
-                                        };
-
-        RigCachedPatch.OnRigCached += rig =>
-                                      {
-                                          Transform left  = GetShoulderTransform(rig, true);
-                                          Transform right = GetShoulderTransform(rig, false);
-
-                                          Vector3 lPos = left.localPosition;
-                                          Vector3 rPos = right.localPosition;
-
-                                          lPos.y = DefaultYPosition;
-                                          rPos.y = DefaultYPosition;
-
-                                          left.localPosition  = lPos;
-                                          right.localPosition = rPos;
-                                      };
+        RefreshRigs();
     }
 
-    private Transform GetShoulderTransform(VRRig rig, bool isLeft) =>
-            isLeft ? rig.leftHand.rigTarget.transform.parent.parent : rig.rightHand.rigTarget.transform.parent.parent;
+    private void OnEnable()
+    {
+        instance = this;
+
+        harmony = new Harmony(Constants.GUID);
+        harmony.Patch(
+                AccessTools.Method(typeof(GorillaIKMgr), nameof(GorillaIKMgr.LateUpdate)),
+                postfix: new HarmonyMethod(typeof(Plugin), nameof(AfterIKUpdate)));
+
+        VRRigCache.OnPostInitialize += RefreshRigs;
+        VRRigCache.OnRigActivated   += OnRigActivated;
+        VRRigCache.OnRigDeactivated += OnRigDeactivated;
+
+        if (!networking)
+            networking = gameObject.AddComponent<NetworkManager>();
+
+        networking.Init(this);
+
+        RefreshRigs();
+    }
+
+    private void OnDisable()
+    {
+        harmony?.UnpatchSelf();
+        instance = null;
+
+        VRRigCache.OnPostInitialize -= RefreshRigs;
+        VRRigCache.OnRigActivated   -= OnRigActivated;
+        VRRigCache.OnRigDeactivated -= OnRigDeactivated;
+
+        if (networking)
+            networking.Close();
+
+        foreach (RigBones bones in leggyRigs.Values)
+            bones.Restore();
+
+        leggyRigs.Clear();
+    }
 
     private void OnPlayerSpawned()
     {
-        Debug.Log("[VRARARARARA] " + VRRig.LocalRig.leftHand.rigTarget.name);
+        if (!isActiveAndEnabled)
+            return;
 
-        Transform left  = GetShoulderTransform(VRRig.LocalRig, true);
-        Transform right = GetShoulderTransform(VRRig.LocalRig, false);
+        RefreshRig(VRRig.LocalRig);
+    }
 
-        Vector3 lPos = left.localPosition;
-        Vector3 rPos = right.localPosition;
+    private void OnRigActivated(RigContainer container)
+    {
+        if (!container)
+            return;
 
-        lPos.y = LegsYPosition;
-        rPos.y = LegsYPosition;
+        RefreshRig(container.Rig);
+    }
 
-        left.localPosition  = lPos;
-        right.localPosition = rPos;
+    private void OnRigDeactivated(RigContainer container)
+    {
+        if (!container)
+            return;
+
+        RestoreRig(container.Rig);
+    }
+
+    internal void RefreshRigs()
+    {
+        RefreshRig(VRRig.LocalRig);
+
+        foreach (VRRig rig in VRRigCache.ActiveRigs)
+            RefreshRig(rig);
+    }
+
+    internal void RefreshPlayer(Player player)
+    {
+        if (player == null || player.IsLocal)
+            return;
+
+        foreach (VRRig rig in VRRigCache.ActiveRigs)
+        {
+            if (!rig || rig.isLocal)
+                continue;
+
+            if (rig.Creator is not PunNetPlayer netPlayer ||
+                netPlayer.PlayerRef != player)
+                continue;
+
+            RefreshRig(rig);
+
+            return;
+        }
+    }
+
+    private void RefreshRig(VRRig rig)
+    {
+        if (!rig)
+            return;
+
+        bool shouldApply = rig.isOfflineVRRig ||
+                           NetworkManager.IsLeggyPerson(rig.Creator);
+
+        if (!shouldApply)
+        {
+            RestoreRig(rig);
+
+            return;
+        }
+
+        if (leggyRigs.TryGetValue(rig, out RigBones cachedBones))
+        {
+            cachedBones.Apply();
+
+            return;
+        }
+
+        if (!RigBones.TryDidCanCreate(rig, out RigBones bones))
+        {
+            Logger.LogWarning($"Could not do the bones thingy for {rig.name}");
+
+            return;
+        }
+
+        bones.Apply();
+        leggyRigs.Add(rig, bones);
+    }
+
+    private void RestoreRig(VRRig rig)
+    {
+        if (!rig)
+            return;
+
+        if (!leggyRigs.TryGetValue(rig, out RigBones bones))
+            return;
+
+        bones.Restore();
+        leggyRigs.Remove(rig);
+    }
+
+    private static void AfterIKUpdate(ref JobHandle ___jobXformHandle)
+    {
+        if (!instance || instance.leggyRigs.Count == 0)
+            return;
+
+        ___jobXformHandle.Complete();
+
+        foreach (RigBones bones in instance.leggyRigs.Values)
+            bones.AlignDaHandsPwettyPwease();
     }
 }
